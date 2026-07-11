@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>老师扫码扣款终端</title>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://unpkg.com/html5-qrcode"></script>
+    <style>
+        * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body { background: #f0f4f8; margin: 0; padding: 15px; text-align: center; }
+        .card-box { background: white; max-width: 420px; margin: 15px auto; border-radius: 16px; padding: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.08); }
+        h2 { color: #1e293b; margin-top: 0; }
+        input { width: 100%; padding: 14px; margin: 12px 0; font-size: 20px; border: 2px solid #cbd5e1; border-radius: 10px; text-align: center; outline: none; }
+        input:focus { border-color: #3b82f6; }
+        button { width: 100%; padding: 14px; font-size: 18px; font-weight: bold; color: white; border: none; border-radius: 10px; cursor: pointer; transition: 0.2s; margin-top: 8px; }
+        .btn-blue { background-color: #3b82f6; }
+        .btn-blue:hover { background-color: #2563eb; }
+        .btn-green { background-color: #10b981; }
+        .btn-green:hover { background-color: #059669; }
+        .btn-danger { background-color: #ef4444; }
+
+        /* 摄像头视口 */
+        #reader { width: 100%; margin-top: 15px; display: none; border-radius: 12px; overflow: hidden; border: 3px solid #3b82f6; background: #000; }
+
+        /* 交易结果卡片 */
+        .result-card { 
+            display: none; 
+            margin-top: 15px; 
+            padding: 22px; 
+            border-radius: 16px; 
+            color: white; 
+            box-shadow: 0 8px 20px rgba(0,0,0,0.12);
+        }
+
+        .card-success { background: linear-gradient(135deg, #10b981, #059669); }
+        .card-error { background: linear-gradient(135deg, #ef4444, #dc2626); }
+
+        .animate-pop { animation: popIn 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
+        .animate-shake { animation: shake 0.4s ease-in-out; }
+
+        @keyframes popIn { 0% { transform: scale(0.7); opacity:0; } 100% { transform: scale(1); opacity:1; } }
+        @keyframes shake { 0%, 100% { transform: translateX(0); } 20%, 60% { transform: translateX(-10px); } 40%, 80% { transform: translateX(10px); } }
+
+        /* 确认弹窗 */
+        .modal { display: none; position: fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); justify-content:center; align-items:center; z-index:99; }
+        .modal-content { background:white; padding:25px; border-radius:16px; width:85%; max-width:320px; }
+    </style>
+</head>
+<body>
+
+    <div class="card-box">
+        <h2>📷 扫码扣款 / 充值终端</h2>
+        <p style="color:#64748b; font-size:14px; margin-bottom: 5px;">扣款输入负数 (例: -5)，充值输入正数 (例: 5)</p>
+
+        <input type="number" id="chargeAmount" placeholder="输入变动金额 (例: -5)">
+        <button class="btn-blue" id="scanBtn" onclick="openConfirmModal()">开启摄像头扫码</button>
+        <button class="btn-danger" id="stopBtn" style="display:none;" onclick="stopScan()">关闭摄像头</button>
+
+        <div id="reader"></div>
+
+        <div id="resultCard" class="result-card">
+            <div id="studentNameDisplay" style="font-size:18px; font-weight:bold; background: rgba(255,255,255,0.25); padding: 4px 14px; border-radius: 20px; display:inline-block; margin-bottom:10px;">👦 持卡人: --</div>
+            <h3 id="statusBadge" style="margin:0 0 8px 0; font-size: 24px;">交易成功 🎉</h3>
+            <div id="statusSubtext" style="font-size:14px; opacity:0.9;">当前卡内最新余额</div>
+            <div id="balanceDisplay" style="font-size:38px; font-weight:bold; margin: 6px 0;">$0.00</div>
+            <div id="detailDisplay" style="font-size:14px; background: rgba(0,0,0,0.15); padding: 6px 12px; border-radius: 20px; display:inline-block; margin-top:4px;"></div>
+            
+            <button class="btn-blue" style="margin-top:15px; background:white; color:#1e293b;" onclick="continueNextScan()">🔄 扫下一张卡</button>
+        </div>
+    </div>
+
+    <div id="modal" class="modal">
+        <div class="modal-content">
+            <h3 id="modalMsg" style="margin-top:0; color:#1e293b;">确认扣款？</h3>
+            <button class="btn-green" onclick="startScan()" style="margin-bottom:10px;">确认并开启相机</button>
+            <button class="btn-danger" onclick="closeModal()">取消</button>
+        </div>
+    </div>
+
+    <script>
+        const SUPABASE_URL = "https://bordebgadadndigkrtyg.supabase.co";
+        const SUPABASE_ANON_KEY = "sb_publishable_4mGYVgUNCvkYn84lImKqGQ_fh3fPdpc";
+        const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+        let pendingAmount = 0;
+        let html5QrCode = null;
+        let isScanning = false;
+
+        function openConfirmModal() {
+            const val = parseFloat(document.getElementById('chargeAmount').value);
+            if (isNaN(val) || val === 0) {
+                showErrorCard("未知持卡人", "提示 ⚠️", "请输入有效金额", "扣款请输入负数，充值请输入正数");
+                return;
+            }
+            pendingAmount = val;
+
+            const text = val < 0 ? `扣除 $${Math.abs(val)}` : `充值 $${val}`;
+            document.getElementById('modalMsg').innerText = `确认要 ${text} 吗？`;
+            document.getElementById('modal').style.display = "flex";
+        }
+
+        function closeModal() { document.getElementById('modal').style.display = "none"; }
+
+        // 启动摄像头
+        async function startScan() {
+            closeModal();
+            document.getElementById('resultCard').style.display = "none";
+            document.getElementById('reader').style.display = "block";
+            document.getElementById('scanBtn').style.display = "none";
+            document.getElementById('stopBtn').style.display = "block";
+
+            if (!html5QrCode) {
+                html5QrCode = new Html5Qrcode("reader");
+            }
+
+            try {
+                // 优先使用后置摄像头 (environment)
+                await html5QrCode.start(
+                    { facingMode: "environment" },
+                    { fps: 10, qrbox: { width: 220, height: 220 } },
+                    onScanSuccess,
+                    () => {} // 忽略过程帧错误
+                );
+                isScanning = true;
+            } catch (err) {
+                console.error("摄像头启动失败:", err);
+                document.getElementById('reader').style.display = "none";
+                document.getElementById('scanBtn').style.display = "block";
+                document.getElementById('stopBtn').style.display = "none";
+
+                let errMsg = "摄像头打开失败，请检查浏览器摄像头权限！";
+                if (location.protocol === 'file:') {
+                    errMsg = "⚠️ 错误：不能双击本地文件打开！请使用 VS Code 的 Live Server 或部署到网页地址访问。";
+                }
+                showErrorCard("系统提示", "无法调起摄像头 📷", "请授权浏览器使用摄像头", errMsg);
+            }
+        }
+
+        // 停止摄像头
+        async function stopScan() {
+            if (html5QrCode && isScanning) {
+                try { await html5QrCode.stop(); } catch(e){}
+                isScanning = false;
+            }
+            document.getElementById('reader').style.display = "none";
+            document.getElementById('scanBtn').style.display = "block";
+            document.getElementById('stopBtn').style.display = "none";
+        }
+
+        // 扫码成功回调
+        async function onScanSuccess(cardId) {
+            await stopScan(); // 扫到码后暂停相机
+
+            try {
+                const { data, error } = await db.from('cards').select('*').eq('id', cardId).single();
+
+                if (error || !data) {
+                    showErrorCard("未登记卡片", "无效卡片 ⚠️", "云端数据库无此记录", "请确认二维码是否有效");
+                    playWarningSound();
+                    speakText("未找到此卡片");
+                    return;
+                }
+
+                const studentName = data.name || "小朋友";
+                let currentBal = parseFloat(data.balance);
+
+                // 余额不足
+                if (pendingAmount < 0 && currentBal < Math.abs(pendingAmount)) {
+                    const need = Math.abs(pendingAmount);
+                    showErrorCard(
+                        studentName,
+                        "余额不足 ⚠️",
+                        `当前余额仅剩: $${currentBal.toFixed(2)}`,
+                        `无法扣除: $${need.toFixed(2)}`
+                    );
+                    playWarningSound();
+                    speakText(`${studentName} 余额不足！当前只有 ${currentBal.toFixed(0)} 元`);
+                    return;
+                }
+
+                // 更新余额
+                let newBal = currentBal + pendingAmount;
+                const { error: updateError } = await db.from('cards').update({ balance: newBal }).eq('id', cardId);
+
+                if (updateError) throw updateError;
+
+                if (pendingAmount < 0) {
+                    // 扣款成功
+                    showSuccessCard(
+                        studentName,
+                        "扣款成功 💸",
+                        "扣款后卡内最新余额",
+                        newBal,
+                        `本次扣除: -$${Math.abs(pendingAmount).toFixed(2)}`
+                    );
+                    speakText(`${studentName} 扣款成功 ${Math.abs(pendingAmount)} 元，剩余 ${newBal.toFixed(0)} 元`);
+                } else {
+                    // 充值成功
+                    showSuccessCard(
+                        studentName,
+                        "充值成功 🎉",
+                        "当前卡内最新余额",
+                        newBal,
+                        `本次充值: +$${pendingAmount.toFixed(2)}`
+                    );
+                    speakText(`${studentName} 充值成功 ${pendingAmount} 元，最新余额 ${newBal.toFixed(0)} 元`);
+                }
+
+            } catch (err) {
+                showErrorCard("系统错误", "交易异常 ❌", "无法完成更新", err.message);
+            }
+        }
+
+        // 连续扫下一张卡
+        function continueNextScan() {
+            document.getElementById('resultCard').style.display = "none";
+            startScan();
+        }
+
+        function showSuccessCard(name, title, subtext, balance, detail) {
+            const card = document.getElementById('resultCard');
+            card.className = "result-card card-success animate-pop";
+            document.getElementById('studentNameDisplay').innerText = `👦 持卡人: ${name}`;
+            document.getElementById('statusBadge').innerText = title;
+            document.getElementById('statusSubtext').innerText = subtext;
+            document.getElementById('balanceDisplay').innerText = `$${balance.toFixed(2)}`;
+            document.getElementById('detailDisplay').innerText = detail;
+            card.style.display = "block";
+        }
+
+        function showErrorCard(name, title, subtext, detail) {
+            const card = document.getElementById('resultCard');
+            card.className = "result-card card-error animate-shake";
+            document.getElementById('studentNameDisplay').innerText = `👦 持卡人: ${name}`;
+            document.getElementById('statusBadge').innerText = title;
+            document.getElementById('statusSubtext').innerText = subtext;
+            document.getElementById('balanceDisplay').innerText = "交易失败";
+            document.getElementById('detailDisplay').innerText = detail;
+            card.style.display = "block";
+        }
+
+        function speakText(text) {
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
+                const u = new SpeechSynthesisUtterance(text);
+                u.lang = 'zh-CN';
+                u.rate = 1.0;
+                window.speechSynthesis.speak(u);
+            }
+        }
+
+        function playWarningSound() {
+            try {
+                const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                const osc = ctx.createOscillator();
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(220, ctx.currentTime);
+                osc.connect(ctx.destination);
+                osc.start();
+                osc.stop(ctx.currentTime + 0.35);
+            } catch(e){}
+        }
+    </script>
+</body>
+</html>
